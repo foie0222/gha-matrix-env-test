@@ -1,0 +1,123 @@
+name: B検証 Plan (stg)
+
+# 本番の terraform-apply.stg.yml の「detect → plan」部分に相当。
+# apply はここでは行わず、planfile を artifact に残して承認待ち Issue を立てるだけ。
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: b-plan-stg
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      roots: ${{ steps.roots.outputs.roots }}
+      count: ${{ steps.roots.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # 本番では ./.github/actions/detect-tf-roots が差分から算出する。
+      # ここは検証用に「変更のあった tf/ 配下のルート」を素朴に拾う。
+      - id: roots
+        run: |
+          base="${{ github.event.before }}"
+          git cat-file -e "$base" 2>/dev/null || base="$(git rev-parse HEAD^)"
+          roots="$(git diff --name-only "$base" "${{ github.sha }}" -- 'tf/**' \
+            | sed -E 's#^tf/([^/]+/[^/]+)/.*#\1#' | sort -u | grep . || true)"
+          [ -z "$roots" ] && roots="stg/network"   # 検証用フォールバック
+          json="$(printf '%s\n' "$roots" | jq -R . | jq -sc .)"
+          echo "roots=$json" >> "$GITHUB_OUTPUT"
+          echo "count=$(printf '%s\n' "$roots" | wc -l)" >> "$GITHUB_OUTPUT"
+          echo "対象ルート: $json"
+
+  plan:
+    needs: detect
+    if: needs.detect.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        root: ${{ fromJSON(needs.detect.outputs.roots) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # artifact 名にスラッシュは使えないので stg/network -> stg-network
+      - id: slug
+        run: echo "value=${{ matrix.root }}" | tr '/' '-' >> "$GITHUB_OUTPUT"
+
+      # 本番: terraform init && terraform plan -out=tfplan
+      - name: plan
+        run: |
+          mkdir -p out
+          cat > out/tfplan <<EOF
+          [FAKE PLANFILE] root=${{ matrix.root }} sha=${{ github.sha }}
+          Plan: 1 to add, 0 to change, 0 to destroy.
+          EOF
+
+      # 承認者が「ボタンを押す前に読む」画面。ここに plan 全文が出る。
+      - name: run サマリに plan を出力
+        run: |
+          {
+            echo "## plan: \`${{ matrix.root }}\`"
+            echo '```'
+            cat out/tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: planfile を artifact 保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ steps.slug.outputs.value }}
+          path: out/tfplan
+          retention-days: 5
+
+  notify:
+    needs: [detect, plan]
+    runs-on: ubuntu-latest
+    steps:
+      # apply 側が matrix を復元するために対象ルート一覧も artifact に残す
+      - run: echo '${{ needs.detect.outputs.roots }}' > roots.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roots
+          path: roots.json
+          retention-days: 5
+
+      - name: 承認待ち Issue を起票
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${RUN_ID}"
+          gh issue create \
+            --title "terraform apply 承認待ち: stg (run ${RUN_ID})" \
+            --body "$(cat <<EOF
+          **対象ルート**: \`${{ needs.detect.outputs.roots }}\`
+          **コミット**: ${{ github.sha }}
+          **plan の内容**: ${url} の Summary を参照
+
+          ---
+
+          ### 適用する（＝承認）
+          Actions 画面から: [B検証 Apply (stg)](${{ github.server_url }}/${{ github.repository }}/actions/workflows/b-apply.stg.yml)
+          → **Run workflow** → Branch=\`develop\` / plan の run ID=\`${RUN_ID}\`
+
+          またはコマンド1行:
+          \`\`\`
+          gh workflow run b-apply.stg.yml --repo ${{ github.repository }} --ref develop -f plan_run_id=${RUN_ID}
+          \`\`\`
+
+          ### 適用しない
+          この Issue をクローズする（何も適用されない。取り消したい変更なら revert PR）
+          EOF
+          )"

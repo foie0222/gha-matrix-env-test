@@ -1,0 +1,98 @@
+name: B検証 Apply (stg)
+
+# 承認 = 人間がこのワークフローを Run workflow で起動する行為そのもの。
+# 起動できるのは write 権限保持者だけ（GitHub 標準）。誰が押したかは run の actor に残る。
+on:
+  workflow_dispatch:
+    inputs:
+      plan_run_id:
+        description: 'plan の run ID（承認待ち Issue に記載）'
+        required: true
+
+permissions:
+  contents: read
+  actions: read      # 別 run の artifact を取得するのに必要
+  issues: write
+
+concurrency:
+  group: b-apply-stg
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      roots: ${{ steps.roots.outputs.value }}
+      sha: ${{ steps.info.outputs.sha }}
+    steps:
+      # 指定された plan run が「develop の成功した plan」であることを確認する
+      - id: info
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          json="$(gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.plan_run_id }}")"
+          name="$(jq -r .name <<<"$json")"
+          branch="$(jq -r .head_branch <<<"$json")"
+          concl="$(jq -r .conclusion <<<"$json")"
+          sha="$(jq -r .head_sha <<<"$json")"
+          echo "run: name=$name branch=$branch conclusion=$concl sha=$sha"
+          [ "$branch" = "develop" ] || { echo "::error::plan run のブランチが develop ではありません: $branch"; exit 1; }
+          [ "$concl" = "success" ] || { echo "::error::plan run が成功していません: $concl"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: roots
+          run-id: ${{ inputs.plan_run_id }}
+          github-token: ${{ github.token }}
+
+      - id: roots
+        run: echo "value=$(jq -c . roots.json)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    needs: meta
+    runs-on: ubuntu-latest
+    # environment のブランチ制限（develop のみ）がここで効く。
+    # 本番ではさらに IAM trust の sub を environment:terraform-stg に限定する。
+    environment: tf-stg-b
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        root: ${{ fromJSON(needs.meta.outputs.roots) }}
+    steps:
+      # plan した時点のコミットを取る（base が進んでいても plan と同じコードで apply）
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+
+      - id: slug
+        run: echo "value=${{ matrix.root }}" | tr '/' '-' >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ steps.slug.outputs.value }}
+          run-id: ${{ inputs.plan_run_id }}
+          github-token: ${{ github.token }}
+
+      # 本番: terraform init && terraform apply tfplan
+      - name: apply
+        run: |
+          echo "=== 承認画面で見た planfile をそのまま適用 ==="
+          cat tfplan
+          echo "=== apply 完了: ${{ matrix.root }} ==="
+
+  close-issue:
+    needs: [meta, apply]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num="$(gh issue list --repo "${{ github.repository }}" --state open \
+            --search "terraform apply 承認待ち: stg (run ${{ inputs.plan_run_id }}) in:title" \
+            --json number --jq '.[0].number')"
+          [ -n "$num" ] && [ "$num" != "null" ] || { echo "対応する Issue なし"; exit 0; }
+          gh issue comment "$num" --repo "${{ github.repository }}" \
+            --body "✅ @${{ github.actor }} が承認・適用しました → ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          gh issue close "$num" --repo "${{ github.repository }}"
