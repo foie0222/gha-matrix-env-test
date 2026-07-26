@@ -1,0 +1,77 @@
+name: B検証 PR Plan
+
+# 本番の terraform-plan.yml 相当。PR に plan をコメントするだけで、apply はしない。
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      roots: ${{ steps.roots.outputs.roots }}
+      count: ${{ steps.roots.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # 本番同様 three-dot diff（merge-base 比較）で head 側の変更のみを対象にする
+      - id: roots
+        run: |
+          roots="$(git diff --name-only \
+            "origin/${{ github.base_ref }}...${{ github.event.pull_request.head.sha }}" -- 'tf/**' \
+            | sed -E 's#^tf/([^/]+/[^/]+)/.*#\1#' | sort -u | grep . || true)"
+          if [ -z "$roots" ]; then
+            echo "roots=[]" >> "$GITHUB_OUTPUT"; echo "count=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "roots=$(printf '%s\n' "$roots" | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+          echo "count=$(printf '%s\n' "$roots" | wc -l)" >> "$GITHUB_OUTPUT"
+
+  plan:
+    needs: detect
+    if: needs.detect.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJSON(needs.detect.outputs.roots) }}
+    steps:
+      # pull_request では ref 未指定＝マージコミットで plan するため、
+      # base にしかないリソースも含んだ状態の差分になる
+      - uses: actions/checkout@v4
+
+      - id: plan
+        run: |
+          {
+            echo "Terraform will perform the following actions:"
+            echo ""
+            echo "  # null_resource.reader will be created"
+            echo '  + resource "null_resource" "reader" {'
+            echo "      + id = (known after apply)"
+            echo "    }"
+            echo ""
+            echo "Plan: 1 to add, 0 to change, 0 to destroy."
+          } > plan.txt
+          cat plan.txt
+
+      # マーカーで upsert（再 push すると同じコメントが更新される）
+      - name: PR にコメント
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROOT: ${{ matrix.root }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          marker="<!-- tfplan:${ROOT} -->"
+          body="$(printf '%s\n### plan: `%s` — 差分あり\n\n```\n%s\n```\n\n_マージすると develop で apply 用の plan が走り、承認待ち Issue が立ちます。_' \
+            "$marker" "$ROOT" "$(cat plan.txt)")"
+          id="$(gh api "repos/${{ github.repository }}/issues/${PR}/comments" --paginate \
+            --jq "[.[] | select(.body | startswith(\"$marker\"))] | .[0].id")"
+          if [ -n "$id" ] && [ "$id" != "null" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/${id}" -f body="$body" --jq .id
+          else
+            gh api -X POST "repos/${{ github.repository }}/issues/${PR}/comments" -f body="$body" --jq .id
+          fi
