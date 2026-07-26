@@ -60,8 +60,19 @@ jobs:
         run: |
           mkdir -p out
           cat > out/tfplan <<EOF
-          [FAKE PLANFILE] root=${{ matrix.root }} sha=${{ github.sha }}
+          Terraform will perform the following actions:
+
+            # null_resource.extra will be created
+            + resource "null_resource" "extra" {
+                + id = (known after apply)
+              }
+
           Plan: 1 to add, 0 to change, 0 to destroy.
+
+          --- この planfile の素性 ---
+          root: ${{ matrix.root }}
+          commit: ${{ github.sha }}
+          plan run: ${{ github.run_id }}
           EOF
 
       # 承認者が「ボタンを押す前に読む」画面。ここに plan 全文が出る。
@@ -101,6 +112,7 @@ jobs:
           url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${RUN_ID}"
           gh issue create \
             --repo "${{ github.repository }}" \
+            --assignee foie0222 \
             --title "terraform apply 承認待ち: stg (run ${RUN_ID})" \
             --body "$(cat <<EOF
           **対象ルート**: \`${{ needs.detect.outputs.roots }}\`
