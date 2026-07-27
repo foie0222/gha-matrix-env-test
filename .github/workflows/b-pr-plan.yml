@@ -44,6 +44,9 @@ jobs:
       # base にしかないリソースも含んだ状態の差分になる
       - uses: actions/checkout@v4
 
+      - id: slug
+        run: echo "value=${{ matrix.root }}" | tr '/' '-' >> "$GITHUB_OUTPUT"
+
       - id: plan
         run: |
           {
@@ -55,8 +58,21 @@ jobs:
             echo "    }"
             echo ""
             echo "Plan: 1 to add, 0 to change, 0 to destroy."
+            echo ""
+            echo "--- この planfile の素性 ---"
+            echo "PR: #${{ github.event.pull_request.number }}"
+            echo "root: ${{ matrix.root }}"
+            echo "head sha: ${{ github.event.pull_request.head.sha }}"
           } > plan.txt
           cat plan.txt
+
+      # 逆引き検証用：PR番号・ルート・head SHA を名前に埋めた artifact として保存する。
+      # マージ後は「コミット→PR→head SHA」から、この名前を組み立てて取得できるはず。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-pr${{ github.event.pull_request.number }}-${{ steps.slug.outputs.value }}-${{ github.event.pull_request.head.sha }}
+          path: plan.txt
+          retention-days: 5
 
       # マーカーで upsert（再 push すると同じコメントが更新される）
       - name: PR にコメント

@@ -5,6 +5,7 @@ name: B検証 Plan (stg)
 on:
   push:
     branches: [develop]
+    paths: ['tf/**']
   workflow_dispatch:
 
 permissions:
